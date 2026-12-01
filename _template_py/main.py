@@ -12,13 +12,20 @@ def part2(data):
     return 0
 
 if __name__ == "__main__":
-    file = "sample"
+    filename = "sample"
     if len(sys.argv) > 1:
-        filename = sys.argv[1]
+        print(sys.argv)
+        if sys.argv[1] == "-s":
+            filename = "sample"
+        elif sys.argv[1] == "-i":
+            filename = "input"
+        else:
+            filename = sys.argv[1]
 
-    filename = f"data/{filename}.txt"
+    file = f"data/{filename}.txt"
 
-    f = open(sys.argv[1])
+    f = open(file)
     lines = f.readlines()
     data = [int(l) for l in lines]
     print(part1(data))
+    print(part2(data))
