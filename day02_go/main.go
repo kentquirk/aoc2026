@@ -5,6 +5,7 @@ import (
 	"io"
 	"log"
 	"os"
+	"slices"
 	"strings"
 )
 
@@ -35,7 +36,15 @@ func part1(data string) int {
 }
 
 func part2(data string) int {
-	return 0
+	// rearrange (sort) the data into the longest possible sequence according to the waypoints order
+	sequence := "rvbgyo"
+	s := []byte(data)
+	slices.SortFunc(s, func(a, b byte) int {
+		return strings.IndexByte(sequence, a) - strings.IndexByte(sequence, b)
+	})
+	rearranged := string(s)
+	fmt.Println(rearranged)
+	return part1(rearranged)
 }
 
 func parse(filename string) string {
@@ -67,4 +76,5 @@ func main() {
 		}
 	}
 	fmt.Println(part1(data))
+	fmt.Println(part2(data))
 }
