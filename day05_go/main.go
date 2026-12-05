@@ -119,15 +119,30 @@ func (m *machine) String() string {
 	return s
 }
 
+func (m *machine) PushButton(index int) int {
+	if index < 0 || index >= len(m.buttons) {
+		panic("button index out of range")
+	}
+	v := m.buttons[index].Push(m.value)
+	// "safety" check: only update the machine's value if it's <= 9999
+	if v <= 9999 {
+		m.value = v
+	}
+	return m.value
+}
+
 // Given a machine's current value, push all of its buttons starting from that value
 // and return a set of the new values. Leave the machine's value unchanged.
 func (m *machine) PushAllButtons() set {
+	original := m.value
 	results := newSet()
-	for _, b := range m.buttons {
-		v := b.Push(m.value)
+	for ix := range m.buttons {
+		m.value = original
+		v := m.PushButton(ix)
 		// fmt.Println("Pushed button", b, "on", m.value, "got", v)
 		results.Add(v)
 	}
+	m.value = original
 	return results
 }
 
@@ -160,7 +175,31 @@ func part1(buttons []button) int {
 }
 
 func part2(buttons []button) int {
-	return 0
+	m := &machine{
+		buttons: buttons,
+		value:   0,
+	}
+	results := newSet()
+	results.Add(m.value)
+	prevSize := len(results)
+	for {
+		prevSize = len(results)
+		newResults := newSet()
+		for n := range results {
+			m.value = n
+			newValues := m.PushAllButtons()
+			newResults.AddAll(newValues)
+		}
+		results.AddAll(newResults)
+		if len(results) == prevSize {
+			break
+		}
+	}
+	sum := 0
+	for n := range results {
+		sum += n
+	}
+	return sum
 }
 
 func parse(filename string) []button {
@@ -196,4 +235,5 @@ func main() {
 	}
 	data := parse(filename)
 	fmt.Println(part1(data))
+	fmt.Println(part2(data))
 }
