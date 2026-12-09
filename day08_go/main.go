@@ -39,10 +39,14 @@ func part1(data specs) string {
 //
 // If the length of the starting sequence was M, each step N adds N elements to the sequence. So we
 // know that it takes a triangular number of steps (plus the length of the initial sequence) to
-// reach a certain position in the sequence.
-// The formula for triangular numbers is T_n = n * (n + 1) / 2, where T_n is the nth triangular number.
-// Solving for n in terms of T_n gives n = (-1 + sqrt(1 + 8*T_n)) / 2.
-// This allows us to determine the step at which a certain position is reached.
+// reach a certain position in the sequence. The formula for triangular numbers is
+// T_n = n * (n + 1) / 2, where T_n is the nth triangular number.
+// Solving for n in terms of T_n gives n = int((sqrt(8*T_n + 1) - 1) / 2).
+//
+// This allows us to determine the step at which our desired position is reached.
+//
+// From there, we can recursively trace back to the previous step to find the value at the previous
+// step, and eventually reach the initial seed sequence where the value is known.
 
 func valueAt(n int, data specs) int {
 	if n <= len(data.seed) {
