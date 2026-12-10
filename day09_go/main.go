@@ -138,43 +138,12 @@ func (b *board) connectString(p point) string {
 	return cs
 }
 
-func (d direction) String() string {
-	return string(d)
-}
-
-func (d direction) left() direction {
-	return (d + 3) % 4
-}
-
-func (d direction) right() direction {
-	return (d + 1) % 4
-}
-
-func (d direction) opposite() direction {
-	return (d + 2) % 4
-}
-
-var directionDeltas = map[direction]point{
-	north: {r: -1, c: 0},
-	east:  {r: 0, c: 1},
-	south: {r: 1, c: 0},
-	west:  {r: 0, c: -1},
-}
-
 type point struct {
 	r, c int
 }
 
 func (p point) add(q point) point {
 	return point{p.r + q.r, p.c + q.c}
-}
-
-func (p point) next(d direction) point {
-	return p.add(directionDeltas[d])
-}
-
-func (p point) tunnel(d direction) point {
-	return p.add(directionDeltas[d]).add(directionDeltas[d])
 }
 
 func (p point) String() string {
