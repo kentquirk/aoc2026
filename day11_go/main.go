@@ -103,145 +103,6 @@ func (cpu *accCPU) run(acc int) int {
 	return cpu.acc
 }
 
-// runs a single step of the cpu in reverse on all of the values it finds in the accs set,
-// returning a set of all the possible accumulator values after the reverse step.
-func (cpu *accCPU) reverseStep(accs intSet, target int) intSet {
-	if cpu.pc < 0 || cpu.pc >= len(cpu.code) {
-		return accs
-	}
-	// iterate over all accumulator values and apply the reverse step to each
-	// if there's a conditional, each value will have 2 possible outcomes (one that meets the conditional, one that doesn't)
-	newAccs := newIntSet()
-	inst := cpu.code[cpu.pc]
-	for acc := range accs {
-		if inst.condition != CondNone {
-			// for any nontrivial condition, it might fail so we have to include the value unchanged
-			newAccs.add(acc)
-		}
-
-		switch inst.op {
-		case OpAdd:
-			// condition succeeds or no condition, apply the operation in reverse
-			newAccs.add(acc - inst.arg)
-		case OpSub:
-			// condition succeeds, apply the operation in reverse
-			newAccs.add(inst.arg - acc)
-		}
-	}
-	pc := cpu.pc
-	// for every value in newAccs (the candidate values), we are going to run it forward from the
-	// current pc to see if it actually reaches the end with the target value (2026). Only the ones
-	// that do are valid and worth keeping.
-	keepAccs := newIntSet()
-	for acc := range newAccs {
-		cpu.acc = acc
-		cpu.pc = pc
-		for cpu.pc >= 0 && cpu.pc < len(cpu.code) {
-			cpu.step()
-		}
-		if cpu.acc == target {
-			keepAccs.add(acc)
-		}
-	}
-	newAccs = keepAccs
-	cpu.pc = pc - 1
-	return newAccs
-}
-
-func (cpu *accCPU) runReverse(target int) []int {
-	accs := newIntSet()
-	accs.add(target)
-	cpu.pc = len(cpu.code) - 1
-	for cpu.pc >= 0 && cpu.pc < len(cpu.code) {
-		cpu.dumpInstruction(cpu.pc)
-		accs = cpu.reverseStep(accs, target)
-		// fmt.Println("   ", accs.values())
-		fmt.Println(accs.len())
-		if cpu.pc < 0 {
-			break
-		}
-	}
-	vals := accs.values()
-	// fmt.Println("Possible initial accumulator values:", vals)
-	return vals
-}
-
-func (cpu *accCPU) clone() *accCPU {
-	newCPU := *cpu
-	return &newCPU
-}
-
-// define a goroutine that handles a single level of reverse execution for the CPU
-// we're going to launch a chain of these where each goroutine handles one instruction in reverse,
-// and communicates the valid accumulator values to the next stage via channels.
-func (cpu *accCPU) reverseOneStep(pc int, in chan int, out chan int) {
-	inputs := 0
-	sentValues := make(map[int]struct{})
-	inst := cpu.code[pc]
-
-	checkAndSend := func(candidate, expected int) {
-		cpu.acc = candidate
-		cpu.pc = pc
-		cpu.step()
-
-		if cpu.acc == expected {
-			if _, sent := sentValues[candidate]; !sent {
-				out <- candidate
-				sentValues[candidate] = struct{}{}
-			}
-		}
-	}
-
-	for acc := range in {
-		inputs++
-
-		if inst.condition != CondNone {
-			checkAndSend(acc, acc) // Candidate where the operation is skipped.
-		}
-
-		switch inst.op {
-		case OpAdd:
-			checkAndSend(acc-inst.arg, acc)
-		case OpSub:
-			checkAndSend(inst.arg-acc, acc)
-		}
-	}
-
-	fmt.Println("Step", pc, "processed", inputs)
-	close(out)
-}
-
-// we have to spawn a goroutine for each instruction in reverse order. Each one get
-func (cpu *accCPU) runReverseParallel(target int) int {
-	first := make(chan int, 10)
-	var in, out chan int
-	in = first
-	for i := range slices.Backward(cpu.code) {
-		out = make(chan int, 1)
-		go cpu.clone().reverseOneStep(i, in, out)
-		in = out
-	}
-
-	// send the initial target value into the first channel
-	first <- target
-	close(first)
-	// listen on the last output channel to collect all valid accumulator values
-	// accs := newIntSet()
-	n := 0
-	for range out {
-		if n%1000000 == 0 {
-			fmt.Println("Output processed", n, "values")
-		}
-		// fmt.Println(acc)
-		// accs.add(acc)
-		n++
-	}
-	// vals := accs.values()
-	// fmt.Println("Possible initial accumulator values:", vals)
-	// fmt.Println("Number of possible initial accumulator values:", len(vals))
-	return n
-}
-
 func (cpu *accCPU) reset() {
 	cpu.acc = 0
 	cpu.pc = 0
@@ -282,6 +143,111 @@ func (cpu *accCPU) dumpCode() {
 	}
 }
 
+type interval struct {
+	lo int
+	hi int
+}
+
+// overlaps checks if two intervals overlap
+func (iv *interval) overlaps(other *interval) bool {
+	return (iv.lo <= other.hi && iv.hi >= other.lo) || (other.lo <= iv.hi && other.hi >= iv.lo)
+}
+
+func (iv *interval) adjacent(other *interval) bool {
+	return iv.hi+1 == other.lo || other.hi+1 == iv.lo
+}
+
+func (iv *interval) merge(other *interval) {
+	iv.lo = min(iv.lo, other.lo)
+	iv.hi = max(iv.hi, other.hi)
+}
+
+func (iv *interval) trim(value int, cond condition) *interval {
+	switch cond {
+	case CondLt:
+		if iv.lo >= value {
+			return nil
+		}
+		if iv.hi >= value {
+			iv.hi = value - 1
+		}
+	case CondGt:
+		if iv.hi <= value {
+			return nil
+		}
+		if iv.lo <= value {
+			iv.lo = value + 1
+		}
+	}
+	return iv
+}
+
+func sortAndMerge(ivs []*interval) []*interval {
+	sort.Slice(ivs, func(i, j int) bool {
+		return ivs[i].lo < ivs[j].lo
+	})
+	merged := []*interval{}
+	for _, iv := range ivs {
+		// If the current interval overlaps or is adjacent to the last merged interval, merge them.
+		if len(merged) > 0 && (merged[len(merged)-1].overlaps(iv) || merged[len(merged)-1].adjacent(iv)) {
+			merged[len(merged)-1].merge(iv)
+			continue
+		}
+		merged = append(merged, iv)
+	}
+	return merged
+}
+
+// We're going to run the machine in reverse, but do it with a collection of
+// intervals for all values of the accumulator that can reach the target.
+// We can just work with the ends of the intervals without doing all the intermediate values.
+func (cpu *accCPU) reverseIntervals(intervals []*interval) int {
+	for _, inst := range slices.Backward(cpu.code) {
+		newIntervals := []*interval{}
+
+		for _, iv := range intervals {
+			// We handle both halves of the condition.
+			// For this, the condition failed and the operation was skipped: the input equals the output.
+			// We trim the invervals based on the conditional value.
+			if inst.condition != CondNone {
+				skipped := &interval{lo: iv.lo, hi: iv.hi}
+				switch inst.condition {
+				case CondLt:
+					skipped.lo = max(skipped.lo, inst.conditionArg)
+				case CondGt:
+					skipped.hi = min(skipped.hi, inst.conditionArg)
+				}
+				if skipped.lo <= skipped.hi {
+					newIntervals = append(newIntervals, skipped)
+				}
+			}
+
+			// In this case, the operation executed: invert it, then trim based on the condition.
+			executed := &interval{lo: iv.lo, hi: iv.hi}
+			switch inst.op {
+			case OpAdd:
+				executed.lo = iv.lo - inst.arg
+				executed.hi = iv.hi - inst.arg
+			case OpSub:
+				executed.lo = inst.arg - iv.hi
+				executed.hi = inst.arg - iv.lo
+			}
+
+			if executed.trim(inst.conditionArg, inst.condition) != nil {
+				newIntervals = append(newIntervals, executed)
+			}
+		}
+
+		intervals = sortAndMerge(newIntervals)
+	}
+
+	count := 0
+	for _, iv := range intervals {
+		count += iv.hi - iv.lo + 1
+	}
+	return count
+}
+
 func part1(cpu *accCPU, target int) int {
 	// cpu.dumpCode()
 	cpu.reset()
@@ -289,26 +255,9 @@ func part1(cpu *accCPU, target int) int {
 	return acc
 }
 
-func part2slow(cpu *accCPU, target int) int {
-	cpu.reset()
-	candidates := cpu.runReverse(target)
-	var good, bad []int
-	for _, c := range candidates {
-		cpu.reset()
-		if cpu.run(c) == target {
-			good = append(good, c)
-		} else {
-			bad = append(bad, c)
-		}
-	}
-	// fmt.Println("Good candidates:", good)
-	// fmt.Println("Bad candidates:", bad)
-	return len(good)
-}
-
 func part2(cpu *accCPU, target int) int {
 	cpu.reset()
-	return cpu.runReverseParallel(target)
+	return cpu.reverseIntervals([]*interval{{lo: target, hi: target}})
 }
 
 func parse(filename string) *accCPU {
