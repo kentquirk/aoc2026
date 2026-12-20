@@ -50,6 +50,10 @@ type deriver struct {
 	resolver func(map[string]*coord) (*coord, bool)
 }
 
+func (d *deriver) String() string {
+	return fmt.Sprintf("%s(%s) [%s]", d.name, d.typ, strings.Join(d.prereqs, ", "))
+}
+
 type locationSolver struct {
 	solved   map[string]*coord
 	unsolved map[string][]*deriver
@@ -110,6 +114,75 @@ func (ls *locationSolver) addToQueue(name string) {
 func (ls *locationSolver) markSolved(name string, val *coord) {
 	ls.solved[name] = val
 	delete(ls.unsolved, name)
+}
+
+type equalPair struct {
+	a, b string
+}
+
+func (ls *locationSolver) addAdditionalDerivers() {
+	// we want to walk the unsolved list looking for patterns where we can add additional derivers.
+	// For example, input.txt says MFM is between BPMD and TSV, and another constraint says it’s
+	// between BPMD and SBSGP. Together, those imply TSV = SBSGP.
+	// So we can go through and look at the existing unsolved entries
+	// and try to match this pattern to infer new derivers.
+	equalPairs := make(map[equalPair]struct{})
+	for _, derivers := range ls.unsolved {
+		if len(derivers) < 2 {
+			continue
+		}
+		reversemap := make(map[string][]*deriver) // maps a prerequisite to the derivers that depend on it
+		for _, deriver := range derivers {
+			for _, prereq := range deriver.prereqs {
+				reversemap[prereq] = append(reversemap[prereq], deriver)
+			}
+		}
+		for prereq, derivers := range reversemap {
+			switch len(derivers) {
+			case 0, 1:
+				continue
+			case 2:
+				// just start with the easy case -- two "between" derivers for the same sharing the
+				// same prerequisite
+				fmt.Println("two matching derivers for prerequisite", prereq, derivers)
+				if strings.HasPrefix(derivers[0].typ, "bet") && strings.HasPrefix(derivers[1].typ, "bet") {
+					// find the OTHER prerequisite in each deriver that is not the shared one
+					var other1, other2 string
+					for _, p := range derivers[0].prereqs {
+						if p != prereq {
+							other1 = p
+							break
+						}
+					}
+					for _, p := range derivers[1].prereqs {
+						if p != prereq {
+							other2 = p
+							break
+						}
+					}
+					fmt.Println("Other prerequisites:", other1, other2)
+					equalPairs[equalPair{a: other1, b: other2}] = struct{}{}
+					equalPairs[equalPair{a: other2, b: other1}] = struct{}{}
+				}
+			default:
+				fmt.Println("too many matching derivers", prereq, derivers)
+			}
+		}
+	}
+	for pair := range equalPairs {
+		ls.AddUnsolved(pair.a, &deriver{
+			name:    pair.a,
+			typ:     "equal",
+			prereqs: []string{pair.b},
+			resolver: func(solved map[string]*coord) (*coord, bool) {
+				rc, ok := solved[pair.b]
+				if !ok {
+					return nil, false
+				}
+				return rc, true
+			},
+		})
+	}
 }
 
 // solveFor attempts to solve for the coordinate of the given name. We can't do it recursively
@@ -340,6 +413,9 @@ func parse(filename string) *locationSolver {
 			log.Fatalf("unrecognized constraint: '%s'", c)
 		}
 	}
+
+	// now we add any additional derivers that we can find
+	ls.addAdditionalDerivers()
 
 	return ls
 }
