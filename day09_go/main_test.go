@@ -186,6 +186,7 @@ func TestCollectOneSegmentConnections(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			b := parseBoard(strings.Split(tt.board, "\n"))
+			b.segments = b.collectAllSegments()
 			if len(b.segments) != tt.segments {
 				t.Errorf("collectAllSegments() returned %d segments, want %d", len(b.segments), tt.segments)
 			}

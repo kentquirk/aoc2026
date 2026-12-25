@@ -17,6 +17,46 @@ func abs(x int) int {
 	return x
 }
 
+type point struct {
+	r, c int
+}
+
+func (p point) add(q point) point {
+	return point{p.r + q.r, p.c + q.c}
+}
+
+func (p point) next(dir string) point {
+	switch dir {
+	case "U":
+		return p.up()
+	case "D":
+		return p.down()
+	case "L":
+		return p.left()
+	case "R":
+		return p.right()
+	default:
+		panic("invalid direction")
+	}
+}
+
+func (p point) up() point {
+	return point{p.r - 1, p.c}
+}
+func (p point) down() point {
+	return point{p.r + 1, p.c}
+}
+func (p point) left() point {
+	return point{p.r, p.c - 1}
+}
+func (p point) right() point {
+	return point{p.r, p.c + 1}
+}
+
+func (p point) String() string {
+	return fmt.Sprintf("(%d, %d)", p.r, p.c)
+}
+
 type traceShape byte
 
 const (
@@ -35,21 +75,6 @@ const (
 type segment struct {
 	endpoints [2]point
 	points    []point
-}
-
-// Two segments can be joined if their endpoints are adjacent and have the correct connecting trace shapes.
-func (s *segment) canJoin(other *segment) bool {
-	// Two segments can be joined if their endpoints are adjacent and have the correct connecting trace shapes.
-	for _, ep1 := range s.endpoints {
-		for _, ep2 := range other.endpoints {
-			if abs(ep1.r-ep2.r)+abs(ep1.c-ep2.c) == 1 {
-				// endpoints are adjacent
-				// now check if the connecting trace shapes are compatible
-				return true
-			}
-		}
-	}
-	return false
 }
 
 // a region starts as a collection of points.
@@ -148,12 +173,7 @@ func (b *board) Print() {
 }
 
 func in(s traceShape, shapes ...traceShape) bool {
-	for _, sh := range shapes {
-		if s == sh {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(shapes, s)
 }
 
 // Returns a string consisting of the letter UDLR corresponding to which directions we know this
@@ -469,46 +489,6 @@ func (b *board) checkPath(start point) bool {
 		current = next
 	}
 	return steps == b.nonObstructedCount()
-}
-
-type point struct {
-	r, c int
-}
-
-func (p point) add(q point) point {
-	return point{p.r + q.r, p.c + q.c}
-}
-
-func (p point) next(dir string) point {
-	switch dir {
-	case "U":
-		return p.up()
-	case "D":
-		return p.down()
-	case "L":
-		return p.left()
-	case "R":
-		return p.right()
-	default:
-		panic("invalid direction")
-	}
-}
-
-func (p point) up() point {
-	return point{p.r - 1, p.c}
-}
-func (p point) down() point {
-	return point{p.r + 1, p.c}
-}
-func (p point) left() point {
-	return point{p.r, p.c - 1}
-}
-func (p point) right() point {
-	return point{p.r, p.c + 1}
-}
-
-func (p point) String() string {
-	return fmt.Sprintf("(%d, %d)", p.r, p.c)
 }
 
 func (b *board) doSimpleConnections() {
