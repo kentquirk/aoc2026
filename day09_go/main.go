@@ -10,13 +10,6 @@ import (
 	"strings"
 )
 
-func abs(x int) int {
-	if x < 0 {
-		return -x
-	}
-	return x
-}
-
 type point struct {
 	r, c int
 }
@@ -81,7 +74,6 @@ type segment struct {
 type region struct {
 	id     int
 	points []point
-	fills  map[string]map[point]traceShape
 }
 
 // A regionEndpoint identifies a segment endpoint and its direction into a region.
@@ -543,15 +535,22 @@ func part1(b *board) int {
 // each segment of connected, undamaged cells, each of which is a list of points with 2 endpoints.
 // Each endpoint has a region on which it terminates. For a given region, some of its segments may
 // have both endpoints on that region. Connections between endpoints within a region cannot cross.
-// If we treat them as points on the boundary of the region, we can sort them in a consistent order
-// (e.g., clockwise around the region). It is also the case that in any completed region, a pair of
-// adjacent points on the region must be connected.
+// In any completed region, any pair of connected endpoints on the region must leave an even number
+// of unconnected points (or zero points) on both sides of the connection. We can use this property
+// recursively by choosing only the zero connections version (which I will call "adjacent") -- we
+// pick a point and walk a path along the border of the region until we reach another endpoint.
 
-// So our solving strategy is:
-// 1) collect all the endpoints for each region and for each region, sort them in a consistent order.
+// Our solving strategy is:
+// 1) collect all the endpoints for each region.
 // 2) sort the regions by size (smallest first)
-// 3) choose a single connection between two adjacent endpoints, and check
-// that the connection we made doesn't make a loop. If not, we can make the smaller subregion and continue recursively.
+// 3) choose a single path between two endpoints that connects along the border of the region and doesn't cross any other endpoints, and
+// 4) check that the path we just made doesn't create a loop.
+
+// (It is guaranteed to loop if the two adjacent endpoints belong to the same segment.) If we do not
+// find a loop, we can combine the two segments into one with the path we just made, remove the path
+// from the region to make a smaller subregion and continue recursively. When we connect the last
+// pair of adjacent endpoints for a region, we must also check that there are no unconnected points
+// remaining in the region. If there are, the configuration is invalid.
 
 func part2(b *board) int {
 	endpoints := make(map[int][]*regionEndpoint)
