@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"maps"
 	"os"
 	"slices"
 	"strings"
@@ -406,20 +405,6 @@ func traceShapeFromPair(cs string) traceShape {
 	return damaged
 }
 
-// given a connect string representing the possible connections for a cell, return the corresponding trace states that
-// could be valid for that connection pattern. The list might be empty.
-func (b *board) possibleTraceShapes(pt point) []traceShape {
-	cs := b.connectString(pt)
-	shapes := []traceShape{}
-	for i := 0; i < len(cs); i++ {
-		for j := i + 1; j < len(cs); j++ {
-			pair := string(cs[i]) + string(cs[j])
-			shapes = append(shapes, traceShapeFromPair(pair))
-		}
-	}
-	return shapes
-}
-
 func (b *board) nonObstructedCount() int {
 	count := 0
 	for r := 0; r < b.height; r++ {
@@ -432,55 +417,58 @@ func (b *board) nonObstructedCount() int {
 	return count
 }
 
-func (b *board) connections(pt point) []point {
-	state := b.cells[pt.r][pt.c]
-	switch state {
-	case vertical:
-		return []point{pt.up(), pt.down()}
-	case horizontal:
-		return []point{pt.left(), pt.right()}
-	case cornerUL:
-		return []point{pt.down(), pt.right()}
-	case cornerUR:
-		return []point{pt.down(), pt.left()}
-	case cornerLL:
-		return []point{pt.up(), pt.right()}
-	case cornerLR:
-		return []point{pt.up(), pt.left()}
-	}
-	return nil
+func (b *board) contains(p point) bool {
+	return p.r >= 0 && p.r < b.height && p.c >= 0 && p.c < b.width
 }
 
-// Once the board is full, we're required to have a single contigous path that
-// touches every non-obstructed cell. We do this by starting from one cell and following
-// the path iteratively according to the trace states of each cell. We count steps
-// before we arrive back at the starting point. The path is valid if the count equals
-// the total number of non-obstructed cells.
-// Every cell in the path has two connections -- we choose one that leads to a cell we have not visited yet.
-// The first cell is the only one that has two valid options for the next step.
-// We can leave out a lot of error checking because the path can't lead off the board or into an obstruction.
+func opposite(dir byte) byte {
+	switch dir {
+	case 'U':
+		return 'D'
+	case 'D':
+		return 'U'
+	case 'L':
+		return 'R'
+	case 'R':
+		return 'L'
+	default:
+		panic("invalid direction")
+	}
+}
+
+// checkPath verifies that all non-obstructed cells form one closed trace.
 func (b *board) checkPath(start point) bool {
+	if !b.contains(start) || len(traceConnections(b.at(start))) != 2 {
+		return false
+	}
 	visited := make(map[point]bool)
 	current := start
-	steps := 0
+	var previous point
+	hasPrevious := false
 	for {
 		if visited[current] {
-			break
+			return current == start && len(visited) == b.nonObstructedCount()
 		}
 		visited[current] = true
-		steps++
-		options := b.connections(current)
-		// choose the next point that has not been visited yet
+		directions := traceConnections(b.at(current))
+		if len(directions) != 2 {
+			return false
+		}
 		var next point
-		for _, opt := range options {
-			if !visited[opt] {
-				next = opt
-				break
+		for i := 0; i < len(directions); i++ {
+			dir := directions[i]
+			neighbor := current.next(string(dir))
+			if !b.contains(neighbor) || !strings.ContainsRune(traceConnections(b.at(neighbor)), rune(opposite(dir))) {
+				return false
+			}
+			if !hasPrevious || neighbor != previous {
+				next = neighbor
 			}
 		}
+		previous = current
+		hasPrevious = true
 		current = next
 	}
-	return steps == b.nonObstructedCount()
 }
 
 func (b *board) doSimpleConnections() {
@@ -508,73 +496,180 @@ func part1(b *board) int {
 	b.regions = b.collectAllRegions()
 	b.segments = b.collectAllSegments()
 	b.Print()
-
-	// // walk the grid, find a damaged cell, and find the region it belongs to
-	// // make a list of all of the regions before we try to fill any of them.
-	// regions := b.collectAllRegions()
-	// fmt.Println(len(regions), "regions found")
-
-	// // generate all the region fills for each region
-	// for _, region := range regions {
-	// 	b.generateRegionFills(region)
-	// }
-
-	// // try to combine the region fills to find a consistent overall board configuration
-	// if !b.combineRegionFills(regions) {
-	// 	fmt.Println("Failed to combine region fills")
-	// 	return -1
-	// }
-	// fmt.Println("Final board:")
-	// fmt.Println(b)
-
 	return b.printingCost()
 }
 
-// our solving strategy for part2 is to collect all the regions into a list of regions, where each
-// region is a contiguous group of damaged cells. each region has an identifier. Similarly, we take
-// each segment of connected, undamaged cells, each of which is a list of points with 2 endpoints.
-// Each endpoint has a region on which it terminates. For a given region, some of its segments may
-// have both endpoints on that region. Connections between endpoints within a region cannot cross.
-// In any completed region, any pair of connected endpoints on the region must leave an even number
-// of unconnected points (or zero points) on both sides of the connection. We can use this property
-// recursively by choosing only the zero connections version (which I will call "adjacent") -- we
-// pick a point and walk a path along the border of the region until we reach another endpoint.
+// The part2 strategy treats each contiguous group of damaged cells as a region and each connected
+// run of undamaged trace as a segment. A segment's endpoints connect to regions; both endpoints
+// may connect to the same region, even at the same point.
+//
+// 1) Collect the endpoints for each region and choose a smallest region to solve first.
+// 2) Choose an endpoint and search for paths through the region to other endpoints. We bias the search
+//    with the left-hand rule: Try relative directions left, straight, then right, but backtrack
+//    and try alternatives when a path fails.
+// 3) For each candidate path, respect the endpoint directions and existing traces. Merge the
+//    connected segments and remove the path's cells from the region, which may split it into
+//    multiple regions. Reject branches that cannot connect their remaining endpoints, or that
+//    leave unreachable cells. Each remaining region must have a positive even number of endpoints.
+// 4) Reject a loop unless it completes the entire board. Otherwise, recursively solve the
+//    remaining regions, undoing the path and segment and region changes when a branch fails.
+// 5) Verify that the completed board has one closed loop covering every non-obstructed cell.
 
-// Our solving strategy is:
-// 1) collect all the endpoints for each region.
-// 2) sort the regions by size (smallest first)
-// 3) choose a single path between two endpoints that connects along the border of the region and doesn't cross any other endpoints, and
-// 4) check that the path we just made doesn't create a loop.
-
-// (It is guaranteed to loop if the two adjacent endpoints belong to the same segment.) If we do not
-// find a loop, we can combine the two segments into one with the path we just made, remove the path
-// from the region to make a smaller subregion and continue recursively. When we connect the last
-// pair of adjacent endpoints for a region, we must also check that there are no unconnected points
-// remaining in the region. If there are, the configuration is invalid.
-
-func part2(b *board) int {
-	endpoints := make(map[int][]*regionEndpoint)
-	for _, seg := range b.segments {
-		for _, ep := range b.regionEndpointsFor(seg) {
-			if ep.region != nil {
-				endpoints[ep.region.id] = append(endpoints[ep.region.id], ep)
+// searchRegions rebuilds the region and segment state after each completed path.
+func (b *board) searchRegions() bool {
+	regions := b.collectAllRegions()
+	if len(regions) == 0 {
+		for r := 0; r < b.height; r++ {
+			for c := 0; c < b.width; c++ {
+				if b.cells[r][c] != obstruction {
+					return b.checkPath(point{r, c})
+				}
 			}
 		}
+		return false
 	}
-	for region := range slices.Sorted(maps.Keys(endpoints)) {
-		eps := endpoints[region]
-		slices.SortFunc(eps, func(a, b *regionEndpoint) int {
-			if a.pt.r != b.pt.r {
-				return a.pt.r - b.pt.r
+
+	segments := b.collectAllSegments()
+	if len(segments) == 0 {
+		// Seed a trace when the input contains only damaged cells.
+		p := regions[0].points[0]
+		for _, shape := range []traceShape{vertical, horizontal, cornerUL, cornerUR, cornerLL, cornerLR} {
+			b.cells[p.r][p.c] = shape
+			if b.searchRegions() {
+				return true
 			}
-			return a.pt.c - b.pt.c
-		})
-		fmt.Printf("Region %d has %d endpoints:\n", region, len(eps))
-		// for _, ep := range eps {
-		// 	fmt.Printf("  (%3d,%3d) %s\n", ep.pt.r, ep.pt.c, ep.direction)
-		// }
+		}
+		b.cells[p.r][p.c] = damaged
+		return false
 	}
-	return 0
+
+	regionAt := make(map[point]*region)
+	for _, reg := range regions {
+		for _, p := range reg.points {
+			regionAt[p] = reg
+		}
+	}
+	endpoints := make(map[int][]*regionEndpoint)
+	for _, seg := range segments {
+		open := 0
+		for _, p := range seg.points {
+			for _, dir := range traceConnections(b.at(p)) {
+				next := p.next(string(dir))
+				if !b.contains(next) {
+					return false
+				}
+				if reg := regionAt[next]; reg != nil {
+					endpoints[reg.id] = append(endpoints[reg.id], &regionEndpoint{
+						region: reg, segment: seg, pt: p, direction: string(dir),
+					})
+					open++
+				} else if !strings.ContainsRune(traceConnections(b.at(next)), rune(opposite(byte(dir)))) {
+					return false
+				}
+			}
+		}
+		if open != 2 {
+			return false
+		}
+	}
+
+	var smallest *region
+	for _, reg := range regions {
+		count := len(endpoints[reg.id])
+		if count == 0 || count%2 != 0 {
+			return false
+		}
+		if smallest == nil || len(reg.points) < len(smallest.points) {
+			smallest = reg
+		}
+	}
+	ports := endpoints[smallest.id]
+	start := ports[0]
+	return b.searchPath(start.pt.next(start.direction), start.direction[0], start, ports)
+}
+
+// return the sequence of directions to try given an incoming direction: left, straight, right
+// this is just a heuristic to try to get a valid path without backtracking too much
+func leftStraightRight(dir byte) [3]byte {
+	switch dir {
+	case 'U':
+		return [3]byte{'L', 'U', 'R'}
+	case 'D':
+		return [3]byte{'R', 'D', 'L'}
+	case 'L':
+		return [3]byte{'D', 'L', 'U'}
+	case 'R':
+		return [3]byte{'U', 'R', 'D'}
+	default:
+		panic("invalid direction")
+	}
+}
+
+func (b *board) searchPath(p point, incoming byte, start *regionEndpoint, ports []*regionEndpoint) bool {
+	for _, dir := range leftStraightRight(incoming) {
+		next := p.next(string(dir))
+		if !b.contains(next) {
+			continue
+		}
+		var pair string
+		for _, d := range "UDLR" {
+			if byte(d) == opposite(incoming) || byte(d) == dir {
+				pair += string(d)
+			}
+		}
+		shape := traceShapeFromPair(pair)
+		if !b.compatibleTraceShape(p, shape) {
+			continue
+		}
+		b.cells[p.r][p.c] = shape
+		if b.at(next) == damaged {
+			if b.searchPath(next, dir, start, ports) {
+				return true
+			}
+		} else {
+			for _, end := range ports {
+				if end != start && end.pt == next && end.direction == string(opposite(dir)) && b.searchRegions() {
+					return true
+				}
+			}
+		}
+		b.cells[p.r][p.c] = damaged
+	}
+	return false
+}
+
+// compatibleTraceShape enforces all connections to already placed trace tiles.
+// returns true if the given trace shape at point p is compatible with all existing neighboring trace shapes.
+func (b *board) compatibleTraceShape(p point, shape traceShape) bool {
+	connections := traceConnections(shape)
+	for _, dir := range "UDLR" {
+		next := p.next(string(dir))
+		connects := strings.ContainsRune(connections, dir)
+		if !b.contains(next) || b.at(next) == obstruction {
+			if connects {
+				return false
+			}
+			continue
+		}
+		if b.at(next) == damaged {
+			continue
+		}
+		neighborConnects := strings.ContainsRune(traceConnections(b.at(next)), rune(opposite(byte(dir))))
+		if connects != neighborConnects {
+			return false
+		}
+	}
+	return true
+}
+
+func part2(b *board) (int, error) {
+	if !b.searchRegions() {
+		return 0, fmt.Errorf("no complete trace found")
+	}
+	b.regions = b.collectAllRegions()
+	b.segments = b.collectAllSegments()
+	b.Print()
+	return b.printingCost(), nil
 }
 
 func load(filename string) []string {
@@ -628,5 +723,9 @@ func main() {
 	b := parseBoard(data)
 	fmt.Println(part1(b))
 	// b.Print()
-	fmt.Println(part2(b))
+	answer, err := part2(b)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(answer)
 }

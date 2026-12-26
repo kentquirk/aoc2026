@@ -306,9 +306,128 @@ func TestRegionEndpointsFor(t *testing.T) {
 					t.Errorf("endpoint %d region = %v, want nil", i, ep.region)
 				}
 			}
+
 			if got[0] != nil && got[1] != nil && got[0].region != nil && got[1].region != nil &&
 				(got[0].region == got[1].region) != tt.sameRegion {
 				t.Errorf("endpoints share a region = %t, want %t", got[0].region == got[1].region, tt.sameRegion)
+			}
+		})
+	}
+}
+
+func TestPart2BacktracksWithinRegion(t *testing.T) {
+	input := `F-7###
+|#|#F7
+|#...|
+L-...|
+##|##|
+##L--J`
+	want := `F-7###
+|#|#F7
+|#L7||
+L-7LJ|
+##|##|
+##L--J`
+	b := parseBoard(strings.Split(input, "\n"))
+	cost, err := part2(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.TrimSpace(b.String()); got != want {
+		t.Errorf("completed board:\n%s\nwant:\n%s", got, want)
+	}
+	if cost != 371507 {
+		t.Errorf("part2() cost = %d, want 371507", cost)
+	}
+	if !b.checkPath(point{0, 0}) {
+		t.Error("part2() produced an invalid loop")
+	}
+}
+
+func TestPart2BacktracksAcrossRegions(t *testing.T) {
+	input := "F.-.\n..7|\n..||\nLJLJ"
+	wrong := "F--7\nL-7|\n..||\nLJLJ"
+	want := "F--7\n|F7|\n||||\nLJLJ"
+
+	bad := parseBoard(strings.Split(wrong, "\n"))
+	if _, err := part2(bad); err == nil {
+		t.Fatal("part2() accepted the earlier region choice that makes the rest impossible")
+	}
+	if got := strings.TrimSpace(bad.String()); got != wrong {
+		t.Errorf("failed search changed board to:\n%s", got)
+	}
+
+	b := parseBoard(strings.Split(input, "\n"))
+	if len(b.collectAllRegions()) != 2 {
+		t.Fatal("test board should have two damaged regions")
+	}
+	if _, err := part2(b); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.TrimSpace(b.String()); got != want {
+		t.Errorf("completed board:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestPart2AllDamageMasks(t *testing.T) {
+	solved := []string{"F--7", "|F7|", "LJLJ"}
+	for mask := 0; mask < 1<<12; mask++ {
+		rows := make([]string, len(solved))
+		for r, line := range solved {
+			row := []byte(line)
+			for c := range row {
+				if mask&(1<<(r*4+c)) != 0 {
+					row[c] = '.'
+				}
+			}
+			rows[r] = string(row)
+		}
+		b := parseBoard(rows)
+		if _, err := part2(b); err != nil {
+			t.Fatalf("mask %d: %v; input %v", mask, err, rows)
+		}
+		if !b.checkPath(point{0, 0}) {
+			t.Fatalf("mask %d: invalid output %s", mask, b)
+		}
+	}
+}
+
+func TestPart2HandlesEmptyAndImpossibleTraces(t *testing.T) {
+	t.Run("all damaged", func(t *testing.T) {
+		b := parseBoard([]string{"..", ".."})
+		if _, err := part2(b); err != nil {
+			t.Fatal(err)
+		}
+		if !b.checkPath(point{0, 0}) {
+			t.Errorf("part2() produced an invalid loop:\n%s", b)
+		}
+	})
+	t.Run("impossible restores board", func(t *testing.T) {
+		b := parseBoard([]string{"F.", "##"})
+		original := b.String()
+		if _, err := part2(b); err == nil {
+			t.Fatal("part2() succeeded for an impossible board")
+		}
+		if b.String() != original {
+			t.Errorf("failed search changed board to:\n%s", b)
+		}
+	})
+}
+
+func TestCheckPathRejectsInvalidLoops(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		board string
+	}{
+		{"disconnected loops", "F7#F7\nLJ#LJ"},
+		{"nonreciprocal connection", "F7\nL7"},
+		{"damaged cell", "F7\nL."},
+		{"off-board connection", "F7\n|J"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			b := parseBoard(strings.Split(tt.board, "\n"))
+			if b.checkPath(point{0, 0}) {
+				t.Error("checkPath() accepted an invalid board")
 			}
 		})
 	}
