@@ -15,6 +15,7 @@ const (
 	Space  cell = '.'
 	Start  cell = '@'
 	Target cell = 'S'
+	Path   cell = 'o'
 )
 
 type direction byte
@@ -80,7 +81,11 @@ var directionDeltas = map[direction]point{
 }
 
 type point struct {
-	r, c int
+	r, c int8
+}
+
+func pt(r, c int) point {
+	return point{r: int8(r), c: int8(c)}
 }
 
 func (p point) add(q point) point {
@@ -108,11 +113,12 @@ func (m *maze) String() string {
 		Space:  " ",
 		Start:  "\x1b[32m@\x1b[0m",
 		Target: "\x1b[31mS\x1b[0m",
+		Path:   "\x1b[34m\u2588\x1b[0m",
 	}
 	var sb strings.Builder
 	for _, row := range m.grid {
-		for _, c := range row {
-			sb.WriteString(pretty[c])
+		for _, col := range row {
+			sb.WriteString(pretty[col])
 		}
 		sb.WriteByte('\n')
 	}
@@ -134,12 +140,18 @@ func (m *maze) canTurnLeft(p point, d direction) bool {
 	return m.grid[next.r][next.c] != Wall
 }
 
+// canGo returns true if the point p can move in direction d without hitting a wall.
+func (m *maze) canGo(p point, d direction) bool {
+	next := p.next(d)
+	return m.grid[next.r][next.c] != Wall
+}
+
 // all the mazes are perfect mazes (i.e., there is a unique path between any two points -- no
 // loops). This means the right-hand rule will always find the unique path from start to target, but
 // it may travel down dead ends before reaching the target. We prune those dead ends as we
 // backtrack. walk from start to target in the maze following the right-hand rule; if that rule
 // leads to a dead end, backtrack along the path, removing segments until we can make a valid move.
-func (m *maze) traverse() int {
+func (m *maze) traverse() []point {
 	path := []point{m.start}
 	current := m.start
 	dir := dn // initial direction, can be any of up, dn, lt, rt
@@ -163,9 +175,12 @@ func (m *maze) traverse() int {
 		}
 		current = next
 	}
-	return len(path) - 1 // we're counting moves, not points
+	return path // we're counting moves, not points
 }
 
+// Each region in the input consists of multiple mazes arranged horizontally, separated by interior
+// walls. All the mazes within a region have the same height and width, and they're all perfect
+// mazes (i.e., there is a unique path between any two points).
 type region []*maze
 
 func part1(data []region) int {
@@ -173,9 +188,14 @@ func part1(data []region) int {
 	for ir, r := range data {
 		sum := 0
 		for im, m := range r {
-			length := m.traverse()
-			fmt.Println(ir, im, length)
-			sum += length
+			path := m.traverse()
+			l := len(path) - 1
+			for _, p := range path {
+				m.grid[p.r][p.c] = Path
+			}
+			fmt.Println(m)
+			fmt.Println(ir, im, l)
+			sum += l
 		}
 		product *= sum
 	}
@@ -183,8 +203,118 @@ func part1(data []region) int {
 	return product
 }
 
+// for part 2, we need to traverse all the mazes in a given region together, with the same move
+// sequence simultaneously.
+
+// We are going to do a breadth-first search to explore all possible move sequences for the robots
+// at once. We keep a queue of all reachable robot configurations, which starts with the initial
+// positions. Each turn, we pop the first configuration off the queue and add all valid next
+// configurations to the end of the queue.
+
+// This ensures that we explore all possible move sequences in a breadth-first manner. The first
+// time our configuration matches the target, we have found the shortest path and can return
+// immediately. We can reject:
+
+// * a move that does not change the position of any robot
+// * a move where all robots occupy the same positions as any earlier step
+
 func part2(data []region) int {
-	return 0
+	product := 1
+	for ir, r := range data {
+		fmt.Println("Processing region", ir)
+		for im, m := range r {
+			fmt.Println("Maze", im)
+			fmt.Println(m)
+		}
+		// Initialize the starting positions for each maze in the region
+		robots := make([]point, len(r))
+		for i, m := range r {
+			robots[i] = m.start
+		}
+		// Start the exploration
+		moves := part2Exploration(r, robots)
+		fmt.Printf("Region %d: %d moves, %s\n", ir, len(moves), moves)
+		product *= len(moves)
+	}
+	return product
+}
+
+type queueItem struct {
+	robots []point
+	parent *queueItem
+	move   direction
+}
+
+func part2Exploration(region region, robots []point) string {
+	queue := []queueItem{{robots: robots, parent: nil}}
+
+	visited := make(map[[18]byte]struct{})
+	visited[stateKey(robots)] = struct{}{}
+
+	for len(queue) > 0 {
+		item := queue[0]
+		queue = queue[1:]
+
+		allOnGoal := true
+		for ix, r := range item.robots {
+			if r != region[ix].target {
+				allOnGoal = false
+				break
+			}
+		}
+		if allOnGoal {
+			// reconstruct the path from the final configuration to the initial configuration
+			path := ""
+			for it := &item; it != nil; it = it.parent {
+				if it.parent != nil {
+					path = string(it.move) + path
+				}
+			}
+			return path
+		}
+
+		for _, dir := range []direction{up, dn, lt, rt} {
+			newBots := make([]point, len(item.robots))
+			changed := false
+			for ix, r := range item.robots {
+				if region[ix].canGo(r, dir) {
+					newBots[ix] = r.add(directionDeltas[dir])
+					changed = true
+				} else {
+					newBots[ix] = r
+				}
+			}
+			if !changed {
+				continue
+			}
+			h := stateKey(newBots)
+			if _, ok := visited[h]; !ok {
+				visited[h] = struct{}{}
+				queue = append(queue, queueItem{robots: newBots, parent: &item, move: dir})
+			}
+		}
+	}
+
+	return ""
+}
+
+// maximally compact representation of robot positions in a 18-byte array (we have up to 12 robots,
+// each with row and column <= 63)
+func stateKey(robots []point) [18]byte {
+	var key [18]byte
+	for i, p := range robots {
+		pos := uint16(p.r)<<6 | uint16(p.c)
+		j := (i / 2) * 3
+
+		if i%2 == 0 {
+			key[j] = byte(pos >> 4)
+			key[j+1] = byte(pos << 4)
+		} else {
+			key[j+1] |= byte(pos >> 8)
+			key[j+2] = byte(pos)
+		}
+	}
+	return key
 }
 
 func parse(filename string) []region {
@@ -237,9 +367,9 @@ func parse(filename string) []region {
 					ix := m*mazeWidth + c // not mazeWidth+1 because we reuse the interior walls of each maze
 					switch l[ix] {
 					case '@':
-						mazes[m].start = point{r, c}
+						mazes[m].start = pt(r, c)
 					case 'S':
-						mazes[m].target = point{r, c}
+						mazes[m].target = pt(r, c)
 					}
 					mazes[m].grid[r][c] = cell(l[ix])
 				}
@@ -266,4 +396,5 @@ func main() {
 	}
 	data := parse(filename)
 	fmt.Println(part1(data))
+	fmt.Println(part2(data))
 }
