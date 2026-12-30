@@ -72,6 +72,12 @@ const (
 	South string = "South"
 	East  string = "East"
 	West  string = "West"
+	NE    string = "NorthEast"
+	NW    string = "NorthWest"
+	SE    string = "SouthEast"
+	SW    string = "SouthWest"
+	NS    string = "NorthSouth"
+	EW    string = "EastWest"
 )
 
 type vertex struct {
@@ -88,12 +94,31 @@ const (
 	Space rune = '.'
 )
 
+const maxDepth = 8
+
+// region room
 type room struct {
-	name         rune
-	recursive    [][]rune
-	mundane      [][]rune
-	gmundane     graph.Graph[string, vertex]
-	mundaneCosts map[string]int
+	name           rune
+	recursive      [][]rune
+	mundane        [][]rune
+	gmundane       graph.Graph[string, vertex]
+	mundaneCosts   map[string]int
+	grecursive     []graph.Graph[string, vertex]
+	recursiveCosts []map[string]int
+}
+
+func newRoom(name rune) *room {
+	r := &room{
+		name:           name,
+		mundaneCosts:   make(map[string]int),
+		recursiveCosts: make([]map[string]int, maxDepth),
+		grecursive:     make([]graph.Graph[string, vertex], maxDepth),
+	}
+	for i := range maxDepth {
+		r.recursiveCosts[i] = make(map[string]int)
+		r.grecursive[i] = graph.New(vertexID)
+	}
+	return r
 }
 
 func (rm *room) String() string {
@@ -124,33 +149,10 @@ func (rm *room) String() string {
 	return sb.String()
 }
 
-type workshop map[rune]*room
-
-// we can move in a direction if there is no wall blocking the way.
-// Going off the border is permitted, not forbidden.
-func (rm *room) canMove(row, col int, dir entry) bool {
-	switch dir {
-	case Top:
-		if row == 0 || rm.mundane[row-1][col] != Wall {
-			return true
-		}
-	case Bottom:
-		if row == len(rm.mundane)-1 || rm.mundane[row+1][col] != Wall {
-			return true
-		}
-	case Left:
-		if col == 0 || rm.mundane[row][col-1] != Wall {
-			return true
-		}
-	case Right:
-		if col == len(rm.mundane[row])-1 || rm.mundane[row][col+1] != Wall {
-			return true
-		}
-	}
-	return false
-}
-
+// This builds a graph from the mundane layout of the room, which is a maze. The cost for each step is 1, and this also builds
+// a map representation of the costs between pairs of entry points. The map only holds the costs for reachable pairs.
 func (rm *room) makeMundaneGraph() graph.Graph[string, vertex] {
+	fmt.Printf("Building mundane graph for room: %c\n", rm.name)
 	g := graph.New(vertexID)
 
 	// // every room has the 4 entrances (Top, Bottom, Left, Right)
@@ -201,14 +203,10 @@ func (rm *room) makeMundaneGraph() graph.Graph[string, vertex] {
 
 	// now we can calculate the cost to traverse all of the pairs of entry nodes in the mundane graph
 	entries := []string{North, South, East, West}
-	for i := 0; i < len(entries); i++ {
-		from := entries[i]
+	for i, from := range entries {
 		for j := i + 1; j < len(entries); j++ {
 			to := entries[j]
 			if path, err := graph.ShortestPath(g, from, to); err == nil {
-				if rm.mundaneCosts == nil {
-					rm.mundaneCosts = make(map[string]int)
-				}
 				cost := 0
 				for i := 0; i < len(path)-1; i++ {
 					if e, err := g.Edge(path[i], path[i+1]); err == nil {
@@ -225,15 +223,121 @@ func (rm *room) makeMundaneGraph() graph.Graph[string, vertex] {
 	return g
 }
 
+// isUntraversable returns true if the room has no traversable mundane paths.
+func (rm *room) isUntraversable() bool {
+	return len(rm.mundaneCosts) == 0
+}
+
+// entersFrom returns true if the room has at a traversable mundane path from the specified edge
+func (rm *room) entersFrom(edge string) bool {
+	switch edge {
+	case North:
+		_, ok1 := rm.mundaneCosts[NS]
+		_, ok2 := rm.mundaneCosts[NE]
+		_, ok3 := rm.mundaneCosts[NW]
+		return ok1 || ok2 || ok3
+	case South:
+		_, ok1 := rm.mundaneCosts[NS]
+		_, ok2 := rm.mundaneCosts[SE]
+		_, ok3 := rm.mundaneCosts[SW]
+		return ok1 || ok2 || ok3
+	case East:
+		_, ok1 := rm.mundaneCosts[EW]
+		_, ok2 := rm.mundaneCosts[NE]
+		_, ok3 := rm.mundaneCosts[SE]
+		return ok1 || ok2 || ok3
+	case West:
+		_, ok1 := rm.mundaneCosts[EW]
+		_, ok2 := rm.mundaneCosts[NW]
+		_, ok3 := rm.mundaneCosts[SW]
+		return ok1 || ok2 || ok3
+	}
+	return false
+}
+
+// region workshop
+type workshop map[rune]*room
+
+// Because recursive rooms name all other rooms, we can't make the recursive graphs until all rooms have been parsed, so
+// it's a method on the workshop type. This function itself is called recursively to build the graphs for all rooms at the specified depth.
+// Depth 0 examines the base mundane layout, while higher depths build the recursive graphs based on the previous depth.
+func (wk workshop) makeRecursiveGraphs(depth int) {
+	// first let's mark all the room IDs that are untraversable as walls in the recursive graph, then we don't have to consider them further
+	// untraversable means the room has no paths at all, or that it is a border room with no entry from the corresponding edge
+	for _, rm := range wk {
+		for r, row := range rm.recursive {
+			for c, rid := range row {
+				current := wk[rid]
+				if current.isUntraversable() {
+					rm.recursive[r][c] = Wall
+				}
+				if r == 0 && !current.entersFrom(North) {
+					rm.recursive[r][c] = Wall
+				}
+				if r == len(rm.recursive)-1 && !current.entersFrom(South) {
+					rm.recursive[r][c] = Wall
+				}
+				if c == 0 && !current.entersFrom(West) {
+					rm.recursive[r][c] = Wall
+				}
+				if c == len(row)-1 && !current.entersFrom(East) {
+					rm.recursive[r][c] = Wall
+				}
+			}
+		}
+	}
+
+	for _, rm := range wk {
+		// add all the traversable cells as vertices in the graph
+		for r, row := range rm.recursive {
+			for c, rid := range row {
+				if rid == Wall {
+					continue
+				}
+				pt := point{r: int8(r), c: int8(c)}
+				rm.grecursive[depth].AddVertex(vertex{name: pt.String(), pos: pt})
+			}
+		}
+
+		// now add the connections between vertices in the recursive graph
+		// unlike the mundane graph, we have to consider all possible directions
+		for r, row := range rm.recursive {
+			for c, rid := range row {
+				if rid == Wall {
+					continue
+				}
+				pt := point{r: int8(r), c: int8(c)}
+				// check all four directions
+				for _, d := range []point{{-1, 0}, {1, 0}, {0, -1}, {0, 1}} {
+					other := pt.add(d)
+					nr, nc := int(other.r), int(other.c)
+					if nr >= 0 && nr < len(rm.recursive) && nc >= 0 && nc < len(row) {
+						nrid := rm.recursive[nr][nc]
+						if nrid != Wall {
+							neighbor := point{r: int8(nr), c: int8(nc)}
+							rm.grecursive[depth].AddEdge(pt.String(), neighbor.String())
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
 // region Parts
-func part1(data workshop) int {
-	for _, r := range data {
+func part1(wk workshop) int {
+	for _, r := range wk {
 		fmt.Println(r)
+	}
+	for _, r := range wk {
+		if r.isUntraversable() {
+			fmt.Printf("Room %c is untraversable\n", r.name)
+		}
 	}
 	return 0
 }
 
-func part2(data workshop) int {
+func part2(wk workshop) int {
 	return 0
 }
 
@@ -262,28 +366,24 @@ func parse(filename string) workshop {
 
 	// we can split the input on "Room" and discard the first one
 	sections := strings.Split(string(b), "Room")[1:]
-	rooms := make([]room, len(sections))
+	wk := make(workshop, len(sections))
 
 	// now each section can be split by an empty line to get the room's name, recursive layout, and mundane layout
-	for i, section := range sections {
+	for _, section := range sections {
 		parts := strings.Split(section, "\n\n")
-		if len(parts) < 2 {
+		if len(parts) < 3 {
 			continue
 		}
-		r := room{}
+		r := newRoom(rune(strings.TrimSpace(parts[0])[1])) // skip the opening quote
 		// parse the room name which is in quotes
-		r.name = rune(strings.TrimSpace(parts[0])[1]) // skip the opening quote
 		r.recursive = parseMap(parts[1])
 		r.mundane = parseMap(parts[2])
 		r.gmundane = r.makeMundaneGraph()
-		rooms[i] = r
+		wk[r.name] = r
 	}
-
-	w := make(workshop)
-	for _, r := range rooms {
-		w[r.name] = &r
-	}
-	return w
+	// after parsing all rooms, we can build the recursive graphs for depth 0
+	wk.makeRecursiveGraphs(0)
+	return wk
 }
 
 func main() {
@@ -299,6 +399,6 @@ func main() {
 			filename = args[0]
 		}
 	}
-	data := parse(filename)
-	fmt.Println(part1(data))
+	wk := parse(filename)
+	fmt.Println(part1(wk))
 }
