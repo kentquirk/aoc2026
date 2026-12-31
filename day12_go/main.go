@@ -1,392 +1,504 @@
 package main
 
 import (
+	"container/heap"
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"os"
+	"slices"
 	"strings"
-
-	"github.com/dominikbraun/graph"
 )
 
-// The workshop consists of rooms, defined recursively.
-// We can model rooms as a graph where each cell is a node and the edges represent possible moves between them;
-// each edge is weighted by the move cost to traverse it.
-
-// Mundane rooms are the base level rooms that contain walls and open spaces; all edge costs in mundane rooms are
-// either 1 or infinity (if blocked by a wall). Each mundane room has an entrance at the center of every border.
-
-// Recursive rooms are composed of mundane rooms arranged in a larger structure. We can calculate the move costs
-// between entrances of recursive rooms based on the move costs of the underlying mundane rooms.
-
-// The puzzle asks us to find the least cost path between the left entrance of an nth-level
-// recursive room (which could be anywhere along the left border) and the right entrance of the same
-// room. For recursive rooms, our graphs need zero-cost edges connecting the entrances of the underlying rooms
-// -- calculating the costs between these entry nodes allows us to collapse the recursive structure into the next
-// layer's graph as costs between its entrances.
-
-// We're going to use github.com/dominikbraun/graph to represent the rooms as graphs and find the least cost paths between entrances.
-
-// region Types
-type direction byte
-
-const (
-	up direction = 'u'
-	dn direction = 'd'
-	lt direction = 'l'
-	rt direction = 'r'
-)
-
-type entry byte
-
-const (
-	Top    entry = 1
-	Bottom entry = 2
-	Left   entry = 4
-	Right  entry = 8
-)
-
-const (
-	TopLeft     entry = Top | Left
-	TopRight    entry = Top | Right
-	BottomLeft  entry = Bottom | Left
-	BottomRight entry = Bottom | Right
-	TopBottom   entry = Top | Bottom
-	LeftRight   entry = Left | Right
-)
-
-func (d direction) String() string {
-	return string(d)
-}
-
-var directionDeltas = map[direction]point{
-	up: {r: -1, c: 0},
-	dn: {r: 1, c: 0},
-	lt: {r: 0, c: -1},
-	rt: {r: 0, c: 1},
-}
-
-const (
-	North string = "North"
-	South string = "South"
-	East  string = "East"
-	West  string = "West"
-	NE    string = "NorthEast"
-	NW    string = "NorthWest"
-	SE    string = "SouthEast"
-	SW    string = "SouthWest"
-	NS    string = "NorthSouth"
-	EW    string = "EastWest"
-)
-
-type vertex struct {
-	name string
-	pos  point
-}
-
-func vertexID(v vertex) string {
-	return v.name
-}
+// The workshop consists of rooms, defined recursively. Each room has a mundane layout (a maze of walls and
+// spaces) and a recursive layout (a grid of room names). At level 0 a room is its mundane layout; at level k a
+// room is its recursive layout with every cell replaced by the level k-1 expansion of the room it names.
+//
+// We never build the expanded grid. Instead, for every room at every level we keep:
+//   - the viable entrances on each side (open border cells that can reach at least one other entrance), and
+//   - the least cost between every reachable pair of those entrances.
+//
+// Level k is computed from level k-1: build a small graph whose nodes are the entrances of each sub-room, with
+// intra-cell edges weighted by the sub-room's level k-1 costs and cross-cell edges (weight 1, one step across
+// the border) joining matching entrances of adjacent sub-rooms. Shortest paths between the outer entrances of
+// that graph give the level k costs. Entrances that reach nothing are pruned, so they act as walls at the next
+// level up.
+//
+// We enter the workshop (room T at the target level) on any open cell of the leftmost column and must reach any
+// cell of the rightmost column, so the answer is the least West->East entrance cost.
 
 const (
 	Wall  rune = '#'
 	Space rune = '.'
 )
 
-const maxDepth = 8
+// region entrances
 
-// region room
-type room struct {
-	name           rune
-	recursive      [][]rune
-	mundane        [][]rune
-	gmundane       graph.Graph[string, vertex]
-	mundaneCosts   map[string]int
-	grecursive     []graph.Graph[string, vertex]
-	recursiveCosts []map[string]int
+type side uint8
+
+const (
+	North side = iota
+	South
+	East
+	West
+)
+
+var sideNames = [4]string{"N", "S", "E", "W"}
+
+// entrance identifies an entry point of a room at some level: the side it is on, and its offset along that
+// side, measured in level-k cells (a column for North/South, a row for East/West).
+type entrance struct {
+	side side
+	off  int64
 }
 
-func newRoom(name rune) *room {
-	r := &room{
-		name:           name,
-		mundaneCosts:   make(map[string]int),
-		recursiveCosts: make([]map[string]int, maxDepth),
-		grecursive:     make([]graph.Graph[string, vertex], maxDepth),
+func (e entrance) String() string {
+	return fmt.Sprintf("%s%d", sideNames[e.side], e.off)
+}
+
+func lessthan(a, b entrance) bool {
+	if a.side != b.side {
+		return a.side < b.side
 	}
-	for i := range maxDepth {
-		r.recursiveCosts[i] = make(map[string]int)
-		r.grecursive[i] = graph.New(vertexID)
+	return a.off < b.off
+}
+
+// pairKey is an unordered pair of entrances. We always store it with a < b.
+type pairKey struct {
+	a, b entrance
+}
+
+func mkPair(a, b entrance) pairKey {
+	if lessthan(b, a) {
+		a, b = b, a
 	}
-	return r
+	return pairKey{a, b}
+}
+
+func (p pairKey) String() string {
+	return p.a.String() + "-" + p.b.String()
+}
+
+// levelInfo is everything we know about one room at one level of expansion.
+type levelInfo struct {
+	size  int64             // side length in cells
+	ents  [4][]entrance     // viable entrances, per side, sorted by offset
+	costs map[pairKey]int64 // least cost between each reachable pair of entrances
+}
+
+// setEntrancesFromCosts eliminates entrances leaving only those that appear in at least one reachable pair.
+func (li *levelInfo) setEntrancesFromCosts() {
+	seen := make(map[entrance]struct{})
+	for p := range li.costs {
+		seen[p.a] = struct{}{}
+		seen[p.b] = struct{}{}
+	}
+	for s := range li.ents {
+		li.ents[s] = nil
+	}
+	for e := range seen {
+		li.ents[e.side] = append(li.ents[e.side], e)
+	}
+	for s := range li.ents {
+		slices.SortFunc(li.ents[s], func(a, b entrance) int {
+			return int(a.off - b.off)
+		})
+	}
+}
+
+func (li *levelInfo) numEntrances() int {
+	n := 0
+	for _, es := range li.ents {
+		n += len(es)
+	}
+	return n
+}
+
+// crossCost returns the least cost from any West entrance to any East entrance.
+func (li *levelInfo) crossCost() (int64, bool) {
+	best := int64(math.MaxInt64)
+	for p, c := range li.costs {
+		if (p.a.side == East && p.b.side == West) || (p.a.side == West && p.b.side == East) {
+			best = min(best, c)
+		}
+	}
+	return best, best != math.MaxInt64
+}
+
+// region grid levels
+
+// gridLevel computes the entrances and costs of a literal grid of walls and spaces. It is used for the mundane
+// layouts (level 0), and by the tests on fully expanded rooms to check the recursive computation.
+func gridLevel(grid [][]rune) levelInfo {
+	n, m := len(grid), len(grid[0])
+	if n != m {
+		log.Fatalf("grid is not square: %dx%d", n, m)
+	}
+	type borderEnt struct {
+		e    entrance
+		r, c int
+	}
+	var bents []borderEnt
+	for r := range n {
+		for c := range m {
+			if grid[r][c] == Wall {
+				continue
+			}
+			if r == 0 {
+				bents = append(bents, borderEnt{entrance{North, int64(c)}, r, c})
+			}
+			if r == n-1 {
+				bents = append(bents, borderEnt{entrance{South, int64(c)}, r, c})
+			}
+			if c == 0 {
+				bents = append(bents, borderEnt{entrance{West, int64(r)}, r, c})
+			}
+			if c == m-1 {
+				bents = append(bents, borderEnt{entrance{East, int64(r)}, r, c})
+			}
+		}
+	}
+
+	li := levelInfo{size: int64(n), costs: make(map[pairKey]int64)}
+	for i, from := range bents {
+		dist := bfs(grid, from.r, from.c)
+		for _, to := range bents[i+1:] {
+			if d := dist[to.r*m+to.c]; d >= 0 {
+				li.costs[mkPair(from.e, to.e)] = int64(d)
+			}
+		}
+	}
+	li.setEntrancesFromCosts()
+	return li
+}
+
+// bfs gives us the data for use in Djikstra's algorithm for breadth-first search.
+// It returns the step distance from (r, c) to every cell of the grid (indexed r*width+c), or -1 if unreachable.
+func bfs(grid [][]rune, r, c int) []int {
+	n, m := len(grid), len(grid[0])
+	dist := make([]int, n*m)
+	for i := range dist {
+		dist[i] = -1
+	}
+	dist[r*m+c] = 0
+	queue := []int{r*m + c}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		cr, cc := cur/m, cur%m
+		for _, d := range [4][2]int{{-1, 0}, {1, 0}, {0, -1}, {0, 1}} {
+			nr, nc := cr+d[0], cc+d[1]
+			if nr < 0 || nr >= n || nc < 0 || nc >= m || grid[nr][nc] == Wall {
+				continue
+			}
+			if next := nr*m + nc; dist[next] < 0 {
+				dist[next] = dist[cur] + 1
+				queue = append(queue, next)
+			}
+		}
+	}
+	return dist
+}
+
+// region weighted graph
+
+type edge struct {
+	to     int
+	weight int64
+}
+
+type graphAdj [][]edge
+
+func (g *graphAdj) addNode() int {
+	*g = append(*g, nil)
+	return len(*g) - 1
+}
+
+func (g graphAdj) link(a, b int, w int64) {
+	g[a] = append(g[a], edge{b, w})
+	g[b] = append(g[b], edge{a, w})
+}
+
+// A basic priority queue for Dijkstra's algorithm.
+type pqItem struct {
+	node     int
+	distance int64
+}
+
+type pq []pqItem
+
+func (q pq) Len() int           { return len(q) }
+func (q pq) Less(i, j int) bool { return q[i].distance < q[j].distance }
+func (q pq) Swap(i, j int)      { q[i], q[j] = q[j], q[i] }
+func (q *pq) Push(x any)        { *q = append(*q, x.(pqItem)) }
+func (q *pq) Pop() any {
+	old := *q
+	it := old[len(old)-1]
+	*q = old[:len(old)-1]
+	return it
+}
+
+// dijkstra returns the least cost from src to every node; unreachable nodes get math.MaxInt64.
+func dijkstra(g graphAdj, src int) []int64 {
+	dist := make([]int64, len(g))
+	for i := range dist {
+		dist[i] = math.MaxInt64
+	}
+	dist[src] = 0
+	q := &pq{{src, 0}}
+	for q.Len() > 0 {
+		cur := heap.Pop(q).(pqItem)
+		if cur.distance > dist[cur.node] {
+			continue
+		}
+		for _, e := range g[cur.node] {
+			if nd := cur.distance + e.weight; nd < dist[e.to] {
+				dist[e.to] = nd
+				heap.Push(q, pqItem{e.to, nd})
+			}
+		}
+	}
+	return dist
+}
+
+// region room
+
+type room struct {
+	name      rune
+	recursive [][]rune
+	mundane   [][]rune
+	levels    []levelInfo // levels[k] is this room expanded k times
 }
 
 func (rm *room) String() string {
-	pretty := map[rune]string{
-		Wall:  "\x1b[33m\u2588\x1b[0m",
-		Space: " ",
-	}
 	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf("\nRoom '%c'\n", rm.name))
-	for _, row := range rm.recursive {
-		for _, col := range row {
-			sb.WriteRune(col)
+	fmt.Fprintf(&sb, "Room '%c'\n", rm.name)
+	for k, li := range rm.levels {
+		fmt.Fprintf(&sb, "  level %d: %d entrances, %d pairs\n", k, li.numEntrances(), len(li.costs))
+		keys := make([]pairKey, 0, len(li.costs))
+		for p := range li.costs {
+			keys = append(keys, p)
 		}
-		sb.WriteByte('\n')
-	}
-	sb.WriteByte('\n')
-	for _, row := range rm.mundane {
-		for _, col := range row {
-			sb.WriteString(pretty[col])
+		slices.SortFunc(keys, func(a, b pairKey) int { return strings.Compare(a.String(), b.String()) })
+		for _, p := range keys {
+			fmt.Fprintf(&sb, "    %s: %d\n", p, li.costs[p])
 		}
-		sb.WriteByte('\n')
 	}
-	sb.WriteString("Mundane Costs:\n")
-	for k, v := range rm.mundaneCosts {
-		sb.WriteString(fmt.Sprintf("  %s: %d\n", k, v))
-	}
-	sb.WriteByte('\n')
 	return sb.String()
 }
 
-// This builds a graph from the mundane layout of the room, which is a maze. The cost for each step is 1, and this also builds
-// a map representation of the costs between pairs of entry points. The map only holds the costs for reachable pairs.
-func (rm *room) makeMundaneGraph() graph.Graph[string, vertex] {
-	fmt.Printf("Building mundane graph for room: %c\n", rm.name)
-	g := graph.New(vertexID)
-
-	// // every room has the 4 entrances (Top, Bottom, Left, Right)
-	g.AddVertex(vertex{name: North})
-	g.AddVertex(vertex{name: South})
-	g.AddVertex(vertex{name: East})
-	g.AddVertex(vertex{name: West})
-
-	// first add all the non-wall cells as vertices in the graph
-	// The vertices are identified by their point coordinates as strings.
-	// We use strings because the entry nodes in the graph are not points.
-	for r, row := range rm.mundane {
-		for c, col := range row {
-			if col == Wall {
-				continue
-			}
-			pt := point{r: int8(r), c: int8(c)}
-			g.AddVertex(vertex{name: pt.String(), pos: pt})
-		}
-	}
-	// now add edges between adjacent non-wall cells
-	// this is not a directed graph, so we only need to add edges down and right
-	// All between-point edges in a mundane graph have a weight of 1.
-	for r := 0; r < len(rm.mundane)-1; r++ {
-		row := rm.mundane[r]
-		for c := range len(row) - 1 {
-			col := row[c]
-			if col == Wall {
-				continue
-			}
-			if rm.mundane[r+1][c] != Wall {
-				g.AddEdge(point{r: int8(r), c: int8(c)}.String(), point{r: int8(r + 1), c: int8(c)}.String(), graph.EdgeWeight(1))
-			}
-			if rm.mundane[r][c+1] != Wall {
-				g.AddEdge(point{r: int8(r), c: int8(c)}.String(), point{r: int8(r), c: int8(c + 1)}.String(), graph.EdgeWeight(1))
-			}
-		}
-	}
-
-	// now we add the entry node edges, which all have a weight of 0
-	// each entry node for a mundane graph connects to the middle of the corresponding edge
-	midRow := len(rm.mundane) / 2
-	midCol := len(rm.mundane[0]) / 2
-	g.AddEdge(North, point{r: int8(0), c: int8(midCol)}.String(), graph.EdgeWeight(0))
-	g.AddEdge(South, point{r: int8(len(rm.mundane) - 1), c: int8(midCol)}.String(), graph.EdgeWeight(0))
-	g.AddEdge(East, point{r: int8(midRow), c: int8(len(rm.mundane[0]) - 1)}.String(), graph.EdgeWeight(0))
-	g.AddEdge(West, point{r: int8(midRow), c: int8(0)}.String(), graph.EdgeWeight(0))
-
-	// now we can calculate the cost to traverse all of the pairs of entry nodes in the mundane graph
-	entries := []string{North, South, East, West}
-	for i, from := range entries {
-		for j := i + 1; j < len(entries); j++ {
-			to := entries[j]
-			if path, err := graph.ShortestPath(g, from, to); err == nil {
-				cost := 0
-				for i := 0; i < len(path)-1; i++ {
-					if e, err := g.Edge(path[i], path[i+1]); err == nil {
-						cost += int(e.Properties.Weight)
-					} else {
-						log.Fatalf("failed to get edge between %s and %s", path[i], path[i+1])
-					}
-				}
-				rm.mundaneCosts[from+to] = cost
-			}
-		}
-	}
-
-	return g
-}
-
-// isUntraversable returns true if the room has no traversable mundane paths.
-func (rm *room) isUntraversable() bool {
-	return len(rm.mundaneCosts) == 0
-}
-
-// entersFrom returns true if the room has at a traversable mundane path from the specified edge
-func (rm *room) entersFrom(edge string) bool {
-	switch edge {
-	case North:
-		_, ok1 := rm.mundaneCosts[NS]
-		_, ok2 := rm.mundaneCosts[NE]
-		_, ok3 := rm.mundaneCosts[NW]
-		return ok1 || ok2 || ok3
-	case South:
-		_, ok1 := rm.mundaneCosts[NS]
-		_, ok2 := rm.mundaneCosts[SE]
-		_, ok3 := rm.mundaneCosts[SW]
-		return ok1 || ok2 || ok3
-	case East:
-		_, ok1 := rm.mundaneCosts[EW]
-		_, ok2 := rm.mundaneCosts[NE]
-		_, ok3 := rm.mundaneCosts[SE]
-		return ok1 || ok2 || ok3
-	case West:
-		_, ok1 := rm.mundaneCosts[EW]
-		_, ok2 := rm.mundaneCosts[NW]
-		_, ok3 := rm.mundaneCosts[SW]
-		return ok1 || ok2 || ok3
-	}
-	return false
-}
-
 // region workshop
-type workshop map[rune]*room
 
-// Because recursive rooms name all other rooms, we can't make the recursive graphs until all rooms have been parsed, so
-// it's a method on the workshop type. This function itself is called recursively to build the graphs for all rooms at the specified depth.
-// Depth 0 examines the base mundane layout, while higher depths build the recursive graphs based on the previous depth.
-func (wk workshop) makeRecursiveGraphs(depth int) {
-	// first let's mark all the room IDs that are untraversable as walls in the recursive graph, then we don't have to consider them further
-	// untraversable means the room has no paths at all, or that it is a border room with no entry from the corresponding edge
-	for _, rm := range wk {
-		for r, row := range rm.recursive {
-			for c, rid := range row {
-				current := wk[rid]
-				if current.isUntraversable() {
-					rm.recursive[r][c] = Wall
+type workshop struct {
+	order []rune // room names in input order
+	rooms map[rune]*room
+}
+
+// buildLevel computes room rm at level k (k >= 1) from level k-1 results.
+func (wk *workshop) buildLevel(rm *room, k int) levelInfo {
+	rows, cols := len(rm.recursive), len(rm.recursive[0])
+	if rows != cols {
+		log.Fatalf("room %c recursive layout is not square: %dx%d", rm.name, rows, cols)
+	}
+
+	type cellNodes struct {
+		li  *levelInfo
+		ids map[entrance]int // the graph node for each of this cell's entrances
+	}
+	cells := make([][]cellNodes, rows)
+	var g graphAdj
+	var sub int64 // side length of the sub-rooms at level k-1
+
+	// one node per viable entrance of each sub-room, with edges weighted by the sub-room's own costs
+	for r := range rows {
+		cells[r] = make([]cellNodes, cols)
+		for c := range cols {
+			x, ok := wk.rooms[rm.recursive[r][c]]
+			if !ok {
+				continue // not a room: a wall
+			}
+			li := &x.levels[k-1]
+			if sub != 0 && li.size != sub {
+				log.Fatalf("room %c: sub-rooms at level %d have different sizes", rm.name, k-1)
+			}
+			sub = li.size
+			ids := make(map[entrance]int, li.numEntrances())
+			for _, es := range li.ents {
+				for _, e := range es {
+					ids[e] = g.addNode()
 				}
-				if r == 0 && !current.entersFrom(North) {
-					rm.recursive[r][c] = Wall
-				}
-				if r == len(rm.recursive)-1 && !current.entersFrom(South) {
-					rm.recursive[r][c] = Wall
-				}
-				if c == 0 && !current.entersFrom(West) {
-					rm.recursive[r][c] = Wall
-				}
-				if c == len(row)-1 && !current.entersFrom(East) {
-					rm.recursive[r][c] = Wall
-				}
+			}
+			for p, w := range li.costs {
+				g.link(ids[p.a], ids[p.b], w)
+			}
+			cells[r][c] = cellNodes{li, ids}
+		}
+	}
+
+	// matching entrances of adjacent sub-rooms are one step apart
+	linkSides := func(a cellNodes, as side, b cellNodes, bs side) {
+		ea, eb := a.li.ents[as], b.li.ents[bs]
+		for i, j := 0, 0; i < len(ea) && j < len(eb); {
+			switch {
+			case ea[i].off < eb[j].off:
+				i++
+			case ea[i].off > eb[j].off:
+				j++
+			default:
+				g.link(a.ids[ea[i]], b.ids[eb[j]], 1)
+				i++
+				j++
+			}
+		}
+	}
+	for r := range rows {
+		for c := range cols {
+			a := cells[r][c]
+			if a.li == nil {
+				continue
+			}
+			if c+1 < cols && cells[r][c+1].li != nil {
+				linkSides(a, East, cells[r][c+1], West)
+			}
+			if r+1 < rows && cells[r+1][c].li != nil {
+				linkSides(a, South, cells[r+1][c], North)
 			}
 		}
 	}
 
-	for _, rm := range wk {
-		// add all the traversable cells as vertices in the graph
-		for r, row := range rm.recursive {
-			for c, rid := range row {
-				if rid == Wall {
-					continue
-				}
-				pt := point{r: int8(r), c: int8(c)}
-				rm.grecursive[depth].AddVertex(vertex{name: pt.String(), pos: pt})
-			}
+	// the outward-facing entrances of the border sub-rooms are this room's entrances
+	type outer struct {
+		e  entrance
+		id int
+	}
+	var outers []outer
+	addOuter := func(a cellNodes, s side, base int64) {
+		for _, e := range a.li.ents[s] {
+			outers = append(outers, outer{entrance{s, base + e.off}, a.ids[e]})
 		}
-
-		// now add the connections between vertices in the recursive graph
-		// unlike the mundane graph, we have to consider all possible directions
-		for r, row := range rm.recursive {
-			for c, rid := range row {
-				if rid == Wall {
-					continue
-				}
-				pt := point{r: int8(r), c: int8(c)}
-				// check all four directions
-				for _, d := range []point{{-1, 0}, {1, 0}, {0, -1}, {0, 1}} {
-					other := pt.add(d)
-					nr, nc := int(other.r), int(other.c)
-					if nr >= 0 && nr < len(rm.recursive) && nc >= 0 && nc < len(row) {
-						nrid := rm.recursive[nr][nc]
-						if nrid != Wall {
-							neighbor := point{r: int8(nr), c: int8(nc)}
-							rm.grecursive[depth].AddEdge(pt.String(), neighbor.String())
-						}
-					}
-				}
+	}
+	for r := range rows {
+		for c := range cols {
+			a := cells[r][c]
+			if a.li == nil {
+				continue
+			}
+			if r == 0 {
+				addOuter(a, North, int64(c)*sub)
+			}
+			if r == rows-1 {
+				addOuter(a, South, int64(c)*sub)
+			}
+			if c == 0 {
+				addOuter(a, West, int64(r)*sub)
+			}
+			if c == cols-1 {
+				addOuter(a, East, int64(r)*sub)
 			}
 		}
 	}
-}
 
-// region Parts
-func part1(wk workshop) int {
-	for _, r := range wk {
-		fmt.Println(r)
-	}
-	for _, r := range wk {
-		if r.isUntraversable() {
-			fmt.Printf("Room %c is untraversable\n", r.name)
+	li := levelInfo{size: sub * int64(rows), costs: make(map[pairKey]int64)}
+	for i, from := range outers {
+		dist := dijkstra(g, from.id)
+		for _, to := range outers[i+1:] {
+			if d := dist[to.id]; d != math.MaxInt64 {
+				li.costs[mkPair(from.e, to.e)] = d
+			}
 		}
 	}
-	return 0
+	li.setEntrancesFromCosts()
+	return li
 }
 
-func part2(wk workshop) int {
-	return 0
+// build computes levels 0 through depth for every room.
+func (wk *workshop) build(depth int) {
+	for _, name := range wk.order {
+		rm := wk.rooms[name]
+		rm.levels = []levelInfo{gridLevel(rm.mundane)}
+	}
+	for k := 1; k <= depth; k++ {
+		// compute everything for level k before storing any of it
+		next := make(map[rune]levelInfo, len(wk.rooms))
+		for _, name := range wk.order {
+			next[name] = wk.buildLevel(wk.rooms[name], k)
+		}
+		for _, name := range wk.order {
+			rm := wk.rooms[name]
+			rm.levels = append(rm.levels, next[name])
+		}
+	}
 }
+
+// region parse
 
 func parseMap(section string) [][]rune {
 	var layout [][]rune
 	for _, line := range strings.Split(section, "\n") {
-		var row []rune
-		for _, ch := range line {
-			row = append(row, ch)
+		if line = strings.TrimSpace(line); line != "" {
+			layout = append(layout, []rune(line))
 		}
-		layout = append(layout, row)
 	}
 	return layout
 }
 
-// region parse
-func parse(filename string) workshop {
+func parse(filename string) *workshop {
 	f, err := os.Open(fmt.Sprintf("./data/%s.txt", filename))
 	if err != nil {
 		log.Fatal(err)
 	}
+	defer f.Close()
 	b, err := io.ReadAll(f)
 	if err != nil {
 		log.Fatal(err)
 	}
 
-	// we can split the input on "Room" and discard the first one
-	sections := strings.Split(string(b), "Room")[1:]
-	wk := make(workshop, len(sections))
-
-	// now each section can be split by an empty line to get the room's name, recursive layout, and mundane layout
-	for _, section := range sections {
+	// split the input on "Room" and discard the first (empty) piece; each section then splits on blank lines
+	// into the room's quoted name, its recursive layout, and its mundane layout
+	wk := &workshop{rooms: make(map[rune]*room)}
+	for _, section := range strings.Split(string(b), "Room")[1:] {
 		parts := strings.Split(section, "\n\n")
 		if len(parts) < 3 {
 			continue
 		}
-		r := newRoom(rune(strings.TrimSpace(parts[0])[1])) // skip the opening quote
-		// parse the room name which is in quotes
-		r.recursive = parseMap(parts[1])
-		r.mundane = parseMap(parts[2])
-		r.gmundane = r.makeMundaneGraph()
-		wk[r.name] = r
+		name := rune(strings.TrimSpace(parts[0])[1]) // skip the opening quote
+		rm := &room{name: name, recursive: parseMap(parts[1]), mundane: parseMap(parts[2])}
+		wk.order = append(wk.order, name)
+		wk.rooms[name] = rm
 	}
-	// after parsing all rooms, we can build the recursive graphs for depth 0
-	wk.makeRecursiveGraphs(0)
 	return wk
 }
 
+func part1(wk *workshop, depth int) int64 {
+	const startingRoom rune = 'T'
+	wk.build(depth)
+
+	top, ok := wk.rooms[startingRoom]
+	if !ok {
+		log.Fatalf("no room %c", startingRoom)
+	}
+	var answer int64 = -1
+	for k, li := range top.levels {
+		total, most := 0, 0
+		for _, name := range wk.order {
+			n := wk.rooms[name].levels[k].numEntrances()
+			total += n
+			most = max(most, n)
+		}
+		if cost, ok := li.crossCost(); ok {
+			answer = cost
+		}
+		fmt.Printf("level %d: size %d, entrances: %d total, %d max per room; %c west->east: %d\n",
+			k, li.size, total, most, startingRoom, answer)
+	}
+	return answer
+}
+
+// region main
+
 func main() {
+	depth := 9
 	args := os.Args[1:]
 	filename := "sample"
 	if len(args) > 0 {
@@ -399,6 +511,8 @@ func main() {
 			filename = args[0]
 		}
 	}
+
 	wk := parse(filename)
-	fmt.Println(part1(wk))
+	fmt.Println(part1(wk, depth))
+
 }
